@@ -6,7 +6,7 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
 };
 
-const GROQ_API_KEY = Deno.env.get("GROQ_API_KEY") ?? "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";
+const GROQ_API_KEY = Deno.env.get("GROQ_API_KEY");
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const MODEL = "llama-3.3-70b-versatile";
 

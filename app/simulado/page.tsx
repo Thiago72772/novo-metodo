@@ -1,6 +1,7 @@
 'use client';
 
-import { supabase, Questao, Tentativa } from '@/lib/supabase';
+import { supabase, Questao, Topico } from '@/lib/supabase';
+import { aplicarResultadoTeste } from '@/lib/ciclo';
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -19,6 +20,7 @@ export default function SimuladoPage() {
   const [tempoRestante, setTempoRestante] = useState(0);
   const [loading, setLoading] = useState(false);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
+  const finalizandoRef = useRef(false);
 
   // Resultado
   const [resultado, setResultado] = useState<{
@@ -32,7 +34,7 @@ export default function SimuladoPage() {
     const { data } = await supabase
       .from('questoes')
       .select('*, topico:topicos(*)')
-      .limit(numQuestoes * 2);
+      .limit(numQuestoes * 6);
 
     if (!data || data.length === 0) {
       setLoading(false);
@@ -40,17 +42,26 @@ export default function SimuladoPage() {
       return;
     }
 
-    // Embaralhar e pegar o número solicitado
-    const shuffled = (data as Questao[]).sort(() => Math.random() - 0.5).slice(0, numQuestoes);
-    setQuestoes(shuffled);
-    setRespostas(new Array(shuffled.length).fill(null));
+    // Sorteio ponderado pelo peso do tópico: quanto maior o peso, maior a chance.
+    const selecionadas = (data as Questao[])
+      .map((q) => ({ q, chave: Math.random() / ((q.topico?.peso ?? 5) + 1) }))
+      .sort((a, b) => a.chave - b.chave)
+      .slice(0, numQuestoes)
+      .map(({ q }) => q);
+
+    setQuestoes(selecionadas);
+    setRespostas(new Array(selecionadas.length).fill(null));
     setAtual(0);
+    finalizandoRef.current = false;
     setTempoRestante(tempoMin * 60);
     setEtapa('simulado');
     setLoading(false);
   };
 
   const finalizar = useCallback(async (resps: (number | null)[], qs: Questao[]) => {
+    if (finalizandoRef.current) return;
+    finalizandoRef.current = true;
+
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
@@ -58,12 +69,20 @@ export default function SimuladoPage() {
 
     let acertos = 0;
     const porArea: Record<string, { acertos: number; total: number }> = {};
+    const porTopico = new Map<string, { topico: Topico; acertos: number; total: number }>();
 
     for (let i = 0; i < qs.length; i++) {
       const q = qs[i];
       const resp = resps[i];
       const correta = resp === q.correta;
       const area = q.topico?.area || 'Geral';
+
+      if (q.topico) {
+        const entrada = porTopico.get(q.topico.id) || { topico: q.topico, acertos: 0, total: 0 };
+        entrada.total++;
+        if (correta) entrada.acertos++;
+        porTopico.set(q.topico.id, entrada);
+      }
 
       if (!porArea[area]) porArea[area] = { acertos: 0, total: 0 };
       porArea[area].total++;
@@ -78,6 +97,11 @@ export default function SimuladoPage() {
         correta,
         area,
       });
+    }
+
+    // Fecha o ciclo dos tópicos envolvidos: nível de domínio e próxima revisão.
+    for (const { topico, acertos: a, total } of Array.from(porTopico.values())) {
+      await aplicarResultadoTeste(topico, a, total);
     }
 
     setResultado({ acertos, total: qs.length, porArea });
@@ -176,7 +200,7 @@ export default function SimuladoPage() {
 
             <div className="text-xs text-muted-foreground bg-muted rounded-lg p-3">
               Aproximadamente {Math.round(tempoMin / numQuestoes * 60)}s por questão.
-              As questões são sorteadas aleatoriamente do banco.
+              As questões vêm do seu banco, com prioridade para os tópicos de maior peso no ENEM.
             </div>
 
             <Button onClick={iniciar} disabled={loading} className="w-full" size="lg">

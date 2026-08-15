@@ -5,11 +5,18 @@ const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey);
 
+export type Microaula = {
+  titulo: string;
+  conteudo: string;
+};
+
 export type Topico = {
   id: string;
   area: string;
   nome: string;
   peso: number;
+  ordem: number;
+  microaulas: Microaula[];
   nivel_dominio: number;
   proxima_revisao: string;
   created_at: string;

@@ -2,13 +2,20 @@
 
 import { supabase, Topico, Questao } from '@/lib/supabase';
 import { callAI } from '@/lib/ai';
+import {
+  MAXIMO_QUESTOES_TESTE,
+  MINIMO_QUESTOES_TESTE,
+  ROTULO_STATUS,
+  StatusTopico,
+  aplicarResultadoTeste,
+} from '@/lib/ciclo';
 import { useEffect, useState, useCallback, Suspense } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
-import { CheckCircle2, XCircle, ArrowRight, Sparkles, Loader2, ChevronLeft } from 'lucide-react';
+import { CheckCircle2, XCircle, ArrowRight, Sparkles, Loader2, ChevronLeft, BookOpen } from 'lucide-react';
 import Link from 'next/link';
 
 export default function EstudoPage() {
@@ -25,6 +32,8 @@ function EstudoContent() {
 
   const [topico, setTopico] = useState<Topico | null>(null);
   const [questoes, setQuestoes] = useState<Questao[]>([]);
+  const [etapa, setEtapa] = useState<'ensinar' | 'testar'>('ensinar');
+  const [aula, setAula] = useState(0);
   const [atual, setAtual] = useState(0);
   const [respostaSelecionada, setRespostaSelecionada] = useState<number | null>(null);
   const [respondido, setRespondido] = useState(false);
@@ -33,8 +42,8 @@ function EstudoContent() {
   const [loading, setLoading] = useState(true);
   const [gerando, setGerando] = useState(false);
   const [erro, setErro] = useState('');
-  const [acertosSeguidos, setAcertosSeguidos] = useState(0);
   const [showResultado, setShowResultado] = useState(false);
+  const [statusFinal, setStatusFinal] = useState<{ nivel: number; status: StatusTopico; proximaRevisao: string } | null>(null);
 
   const carregar = useCallback(async () => {
     if (!topicoId) {
@@ -48,20 +57,36 @@ function EstudoContent() {
       .eq('id', topicoId)
       .maybeSingle();
 
-    setTopico(t as Topico | null);
+    const topicoCarregado = t as Topico | null;
+    setTopico(topicoCarregado);
+    setEtapa(topicoCarregado?.microaulas?.length ? 'ensinar' : 'testar');
 
     const { data: q } = await supabase
       .from('questoes')
       .select('*')
-      .eq('topico_id', topicoId);
+      .eq('topico_id', topicoId)
+      .order('dificuldade', { ascending: true });
 
-    setQuestoes((q as Questao[]) || []);
+    // TESTAR: mini-teste de 3 a 5 questões ao fim das microaulas.
+    setQuestoes(((q as Questao[]) || []).slice(0, MAXIMO_QUESTOES_TESTE));
     setLoading(false);
   }, [topicoId]);
 
   useEffect(() => {
     carregar();
   }, [carregar]);
+
+  const microaulas = topico?.microaulas || [];
+
+  const finalizarTeste = useCallback(
+    async (acertosFinais: number, total: number) => {
+      if (topico) {
+        setStatusFinal(await aplicarResultadoTeste(topico, acertosFinais, total));
+      }
+      setShowResultado(true);
+    },
+    [topico],
+  );
 
   const responder = async (index: number) => {
     if (respondido) return;
@@ -71,32 +96,7 @@ function EstudoContent() {
     const questao = questoes[atual];
     const correta = index === questao.correta;
     setTotalRespondido((v) => v + 1);
-
-    if (correta) {
-      setAcertos((v) => v + 1);
-      const novosAcertosSeguidos = acertosSeguidos + 1;
-      setAcertosSeguidos(novosAcertosSeguidos);
-      // Repetição espaçada: +3 dias * 1.5^acertosSeguidos
-      const dias = Math.round(3 * Math.pow(1.5, novosAcertosSeguidos - 1));
-      const proxima = new Date();
-      proxima.setDate(proxima.getDate() + dias);
-      const novoNivel = Math.min(100, (topico?.nivel_dominio || 0) + 5);
-      await supabase
-        .from('topicos')
-        .update({
-          nivel_dominio: novoNivel,
-          proxima_revisao: proxima.toISOString().split('T')[0],
-        })
-        .eq('id', topicoId!);
-    } else {
-      setAcertosSeguidos(0);
-      const proxima = new Date();
-      proxima.setDate(proxima.getDate() + 1);
-      await supabase
-        .from('topicos')
-        .update({ proxima_revisao: proxima.toISOString().split('T')[0] })
-        .eq('id', topicoId!);
-    }
+    if (correta) setAcertos((v) => v + 1);
 
     await supabase.from('tentativas').insert({
       questao_id: questao.id,
@@ -112,8 +112,20 @@ function EstudoContent() {
       setRespostaSelecionada(null);
       setRespondido(false);
     } else {
-      setShowResultado(true);
+      finalizarTeste(acertos, totalRespondido);
     }
+  };
+
+  const reiniciar = () => {
+    setEtapa(microaulas.length ? 'ensinar' : 'testar');
+    setAula(0);
+    setAtual(0);
+    setShowResultado(false);
+    setStatusFinal(null);
+    setAcertos(0);
+    setTotalRespondido(0);
+    setRespostaSelecionada(null);
+    setRespondido(false);
   };
 
   const gerarQuestao = async () => {
@@ -139,7 +151,7 @@ function EstudoContent() {
           .select('*')
           .single();
         if (data) {
-          setQuestoes((prev) => [...prev, data as Questao]);
+          setQuestoes((prev) => [...prev, data as Questao].slice(0, MAXIMO_QUESTOES_TESTE));
         }
       }
     } catch (e) {
@@ -174,21 +186,79 @@ function EstudoContent() {
           <CardContent className="pt-8 space-y-4">
             <div className="text-5xl">{taxa >= 70 ? '🎯' : '💪'}</div>
             <div>
-              <p className="text-sm text-muted-foreground">Sessão concluída, Alice!</p>
-              <h2 className="text-3xl font-bold mt-1">{acertos}/{totalRespondido}</h2>
+              <p className="text-sm text-muted-foreground">Mini-teste concluído, Alice!</p>
+              <h2 className="text-3xl font-display font-bold mt-1">{acertos}/{totalRespondido}</h2>
               <p className="text-sm text-muted-foreground mt-1">{taxa}% de acerto</p>
             </div>
             <div className="w-full max-w-xs mx-auto">
               <Progress value={taxa} className="h-3" />
             </div>
+            {statusFinal && (
+              <div className="space-y-1 text-sm">
+                <Badge variant={statusFinal.status === 'reforco' ? 'destructive' : 'secondary'}>
+                  {ROTULO_STATUS[statusFinal.status]}
+                </Badge>
+                <p className="text-muted-foreground">
+                  Domínio agora em {statusFinal.nivel}% · próxima revisão em{' '}
+                  {statusFinal.proximaRevisao.split('-').reverse().join('/')}
+                </p>
+              </div>
+            )}
             <div className="flex flex-col gap-2 pt-2">
               <Link href="/"><Button className="w-full">Voltar ao início</Button></Link>
-              <Button variant="outline" onClick={() => { setAtual(0); setShowResultado(false); setAcertos(0); setTotalRespondido(0); setRespostaSelecionada(null); setRespondido(false); }}>
-                Refazer
-              </Button>
+              <Button variant="outline" onClick={reiniciar}>Refazer</Button>
             </div>
           </CardContent>
         </Card>
+      </div>
+    );
+  }
+
+  // ENSINAR: microaulas curtas antes de qualquer questão.
+  if (etapa === 'ensinar' && microaulas.length > 0) {
+    const atualAula = microaulas[aula];
+    const ultima = aula === microaulas.length - 1;
+    return (
+      <div className="pt-4 space-y-4 animate-in-fade">
+        <Link href="/" className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+          <ChevronLeft className="h-4 w-4" /> Voltar
+        </Link>
+
+        <div className="space-y-2">
+          <div className="flex items-center gap-2">
+            <Badge variant="secondary">{topico?.area}</Badge>
+            <span className="text-xs text-muted-foreground flex items-center gap-1">
+              <BookOpen className="h-3 w-3" /> Microaula {aula + 1} de {microaulas.length}
+            </span>
+          </div>
+          <h1 className="text-lg font-display font-bold">{topico?.nome}</h1>
+          <Progress value={((aula + 1) / microaulas.length) * 100} className="h-1.5" />
+        </div>
+
+        <Card className="bg-gradient-to-br from-accent/60 to-card">
+          <CardContent className="pt-6 space-y-2">
+            <h2 className="font-display text-base font-semibold">{atualAula.titulo}</h2>
+            <p className="text-sm leading-relaxed whitespace-pre-wrap">{atualAula.conteudo}</p>
+          </CardContent>
+        </Card>
+
+        <div className="flex gap-2">
+          <Button
+            variant="outline"
+            className="flex-1"
+            onClick={() => setAula((v) => v - 1)}
+            disabled={aula === 0}
+          >
+            <ChevronLeft className="h-4 w-4 mr-1" /> Anterior
+          </Button>
+          <Button
+            className="flex-1"
+            onClick={() => (ultima ? setEtapa('testar') : setAula((v) => v + 1))}
+          >
+            {ultima ? 'Ir para o mini-teste' : 'Próxima microaula'}
+            <ArrowRight className="h-4 w-4 ml-1" />
+          </Button>
+        </div>
       </div>
     );
   }
@@ -206,7 +276,7 @@ function EstudoContent() {
             {topico && (
               <>
                 <Badge variant="secondary">{topico.area}</Badge>
-                <h2 className="text-xl font-bold">{topico.nome}</h2>
+                <h2 className="text-xl font-display font-bold">{topico.nome}</h2>
               </>
             )}
             <p className="text-muted-foreground text-sm">
@@ -243,12 +313,18 @@ function EstudoContent() {
         <div className="flex items-center gap-2">
           <Badge variant="secondary">{topico?.area}</Badge>
           <span className="text-xs text-muted-foreground">
-            Questão {atual + 1} de {questoes.length}
+            Mini-teste · questão {atual + 1} de {questoes.length}
           </span>
         </div>
-        <h1 className="text-lg font-bold">{topico?.nome}</h1>
+        <h1 className="text-lg font-display font-bold">{topico?.nome}</h1>
         <Progress value={(atual / questoes.length) * 100} className="h-1.5" />
       </div>
+
+      {questoes.length < MINIMO_QUESTOES_TESTE && (
+        <p className="text-xs text-muted-foreground">
+          Este tópico tem só {questoes.length} questão(ões) — o ideal do mini-teste é {MINIMO_QUESTOES_TESTE} a {MAXIMO_QUESTOES_TESTE}.
+        </p>
+      )}
 
       {/* Questão */}
       <Card>
@@ -325,7 +401,7 @@ function EstudoContent() {
       )}
 
       {/* Gerar mais questões */}
-      {!respondido && atual === questoes.length - 1 && (
+      {!respondido && questoes.length < MINIMO_QUESTOES_TESTE && (
         <>
           <Button variant="outline" onClick={gerarQuestao} disabled={gerando} className="w-full">
             {gerando ? (
