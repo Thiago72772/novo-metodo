@@ -11,11 +11,12 @@ import { Target, Clock, TrendingUp, Calendar, ArrowRight, Settings, FileText, Pe
 import Link from 'next/link';
 import { format } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
+import { ROTULO_STATUS, StatusTopico, prioridadeMissao, statusTopico } from '@/lib/ciclo';
 
 type MissaoItem = {
   topico: Topico;
   prioridade: number;
-  revisaoVencida: boolean;
+  status: StatusTopico;
 };
 
 export default function HomePage() {
@@ -46,26 +47,38 @@ export default function HomePage() {
     const { data: topicos } = await supabase
       .from('topicos')
       .select('*')
-      .order('peso', { ascending: false });
+      .order('peso', { ascending: false })
+      .order('ordem', { ascending: true });
 
     if (!topicos || topicos.length === 0) {
       setLoading(false);
       return;
     }
 
-    const hoje = new Date().toISOString().split('T')[0];
-    const items: MissaoItem[] = topicos.map((t: Topico) => ({
-      topico: t,
-      prioridade: t.peso * (100 - t.nivel_dominio),
-      revisaoVencida: !!t.proxima_revisao && t.proxima_revisao <= hoje,
-    }));
+    // Acertos seguidos por tópico, para separar "dominado" de "precisa reforço".
+    const { data: tentativas } = await supabase
+      .from('tentativas')
+      .select('correta, criado_em, questao:questoes!inner(topico_id)')
+      .order('criado_em', { ascending: false })
+      .limit(500);
 
-    // Primeiro revisões vencidas, depois por prioridade
-    items.sort((a, b) => {
-      if (a.revisaoVencida && !b.revisaoVencida) return -1;
-      if (!a.revisaoVencida && b.revisaoVencida) return 1;
-      return b.prioridade - a.prioridade;
-    });
+    const seguidos = new Map<string, number>();
+    const quebrado = new Set<string>();
+    for (const t of (tentativas as unknown as { correta: boolean; questao: { topico_id: string } }[]) || []) {
+      const id = t.questao?.topico_id;
+      if (!id || quebrado.has(id)) continue;
+      if (t.correta) seguidos.set(id, (seguidos.get(id) || 0) + 1);
+      else quebrado.add(id);
+    }
+
+    // Missão do dia: novos (por peso) → revisões vencidas → precisa reforço.
+    const items: MissaoItem[] = (topicos as Topico[])
+      .map((t) => {
+        const status = statusTopico(t, seguidos.get(t.id) || 0);
+        return { topico: t, status, prioridade: Math.round(prioridadeMissao(status, t)) };
+      })
+      .filter((i) => i.status !== 'em_dia' && i.status !== 'dominado')
+      .sort((a, b) => b.prioridade - a.prioridade);
 
     setMissoes(items.slice(0, meta));
     setLoading(false);
@@ -188,7 +201,7 @@ export default function HomePage() {
           </Card>
         ) : (
           <div className="space-y-3">
-            {missoes.map(({ topico, prioridade, revisaoVencida }) => (
+            {missoes.map(({ topico, prioridade, status }) => (
               <Link key={topico.id} href={`/estudo?topico=${topico.id}`}>
                 <Card className="hover:shadow-md transition-shadow cursor-pointer group">
                   <CardContent className="pt-4">
@@ -198,9 +211,12 @@ export default function HomePage() {
                           <Badge variant="secondary" className="text-xs">
                             {topico.area}
                           </Badge>
-                          {revisaoVencida && (
-                            <Badge variant="destructive" className="text-xs">
-                              <Clock className="h-3 w-3 mr-1" /> Revisão
+                          {status !== 'novo' && (
+                            <Badge
+                              variant={status === 'reforco' ? 'destructive' : 'outline'}
+                              className="text-xs"
+                            >
+                              <Clock className="h-3 w-3 mr-1" /> {ROTULO_STATUS[status]}
                             </Badge>
                           )}
                         </div>
